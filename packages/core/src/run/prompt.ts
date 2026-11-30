@@ -238,7 +238,7 @@ export function roleBriefing(
     `You are a crew member of ${station.name}, in the ${roomName(me?.config.roomId ?? "")} room.`,
     overseer ? `${overseer.config.name} is the Overseer.` : "The station has no Overseer yet.",
   ].join(" ");
-  // A crew member with dispatch is told exactly who policy lets it reach, and how (ADR-0025).
+  // A crew member with dispatch is told exactly who policy lets it reach, and how (ADR-0027).
   if (me && hasDispatch(me.config) && (context.depth ?? 0) >= station.dispatch.maxDepth) {
     return [
       intro,

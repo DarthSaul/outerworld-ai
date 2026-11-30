@@ -5,7 +5,7 @@ import type { EventStore } from "../storage/event-store.js";
 const MAX_HOPS = 16;
 
 /**
- * Who asked whom for a run (ADR-0025), from the event log: each run's `run.queued` names the run
+ * Who asked whom for a run (ADR-0027), from the event log: each run's `run.queued` names the run
  * above it, so the chain is one indexed lookup per level. Core's `dispatchChain` turns the events
  * into links, root first. A `run.queued` logged before lineage existed names no parent; then
  * `parentOf` (the run's backfilled row) supplies it, so older dispatches still chain.

@@ -202,7 +202,7 @@ export interface SendOptions {
   readonly trigger?: RunTrigger;
   readonly depth?: number;
   readonly dispatchId?: string;
-  /** Lineage (ADR-0025): the run above this one, and its tree's root. Absent: a new tree. */
+  /** Lineage (ADR-0027): the run above this one, and its tree's root. Absent: a new tree. */
   readonly parentRunId?: string;
   readonly rootRunId?: string;
   /** Overrides the session's model settings for this run only (a scheduled job's, ADR-0016). */
@@ -454,7 +454,7 @@ export class RunService {
     if (this.hasActiveRun(sessionId)) {
       throw new ConflictError("a run is already running in this session");
     }
-    // A worker's session belongs to its dispatch until it reports (ADR-0025): a Commander's
+    // A worker's session belongs to its dispatch until it reports (ADR-0027): a Commander's
     // message would start a run outside the request's tree and become its report. Steer instead.
     if (trigger === "user" && this.#o.sessions.hasOpenDispatch(sessionId)) {
       throw new ConflictError(
@@ -523,7 +523,7 @@ export class RunService {
 
   /**
    * Cancels a queued or running run, and every unfinished run it dispatched, level by level
-   * (ADR-0025). A dispatched run's reviews belong to its dispatch, not under it as children, so
+   * (ADR-0027). A dispatched run's reviews belong to its dispatch, not under it as children, so
    * they and theirs are cancelled with it. A finished run is left as it is; its unfinished
    * descendants are still cancelled.
    */
@@ -549,7 +549,7 @@ export class RunService {
   }
 
   /**
-   * Where a run sits in its dispatch tree (ADR-0025): the root, the agents of the run and every
+   * Where a run sits in its dispatch tree (ADR-0027): the root, the agents of the run and every
    * run above it (nearest first), how many runs the tree has dispatched, and what it has spent.
    */
   tree(runId: string): {
@@ -569,13 +569,13 @@ export class RunService {
     };
   }
 
-  /** Whether a tree has reached its spend cap (ADR-0025); never with no cap. */
+  /** Whether a tree has reached its spend cap (ADR-0027); never with no cap. */
   #treeSpent(budgets: Budgets, rootRunId: string): boolean {
     const cap = budgets.perTreeUsd;
     return cap !== null && cap !== undefined && this.#o.spend.forTree(rootRunId).costUsd >= cap;
   }
 
-  /** Stops every other unfinished run of a tree that reached its spend cap (ADR-0025). */
+  /** Stops every other unfinished run of a tree that reached its spend cap (ADR-0027). */
   #cancelTree(rootRunId: string, except: string): void {
     for (const r of this.#o.sessions.treeRuns(rootRunId)) {
       if (r.id !== except && !isTerminal(r.state)) {
@@ -787,7 +787,7 @@ export class RunService {
       }
 
       const connectors = this.#o.connectors;
-      // At the station's depth limit `dispatch` is not offered at all (ADR-0025).
+      // At the station's depth limit `dispatch` is not offered at all (ADR-0027).
       const base = resolveGrants(agent.config, station, connectors?.catalog() ?? {}, {
         depth: run.depth,
       });
@@ -962,7 +962,7 @@ export class RunService {
   }
 
   /**
-   * Budgets before every model call (brief §15, ADR-0025). Returns the cap that blocks, if any;
+   * Budgets before every model call (brief §15, ADR-0027). Returns the cap that blocks, if any;
    * sends each 80% warning once per run, tree, agent-day, or station-day. `rootRunId` adds the
    * run's tree; a session title call has none.
    */
@@ -1054,7 +1054,7 @@ export class RunService {
   }
 
   /**
-   * Strictest approval wins (ADR-0025): a run works under *Ask first* if its own agent or any agent
+   * Strictest approval wins (ADR-0027): a run works under *Ask first* if its own agent or any agent
    * above it in the dispatch chain is *Ask first*, all read from their configs now. An agent that
    * is gone counts as *Ask first*.
    */

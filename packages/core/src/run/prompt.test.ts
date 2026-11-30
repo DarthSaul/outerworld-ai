@@ -172,7 +172,7 @@ describe("roleBriefing", () => {
     );
   });
 
-  it("tells crew with dispatch exactly whom policy lets it reach, and how (ADR-0025)", () => {
+  it("tells crew with dispatch exactly whom policy lets it reach, and how (ADR-0027)", () => {
     const withLab: StationConfig = {
       ...station,
       rooms: [...station.rooms, { id: "lab", name: "Lab", props: [] }],
