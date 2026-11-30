@@ -141,6 +141,7 @@ export { type ChatterLine, type ChatterSnapshot, chatterLines } from "./dashboar
 export {
   BRIDGE_RECT,
   BRIDGE_SECTOR,
+  branchTag,
   type Heading,
   LANE_ARROWS_AT,
   type LanePoint,
@@ -159,6 +160,7 @@ export {
   routeLength,
   sectorFor,
   tagPoint,
+  treeRoute,
 } from "./dashboard/layout.js";
 export {
   type Dashboard,

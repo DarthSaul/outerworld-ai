@@ -6,6 +6,7 @@ import { dispatchReach } from "../policy/dispatch.js";
 import type { CrewActivityEntry } from "../run/crew-activity.js";
 import type { RunState } from "../run/run-state.js";
 import {
+  branchTag,
   LANE_ARROWS_AT,
   type LanePoint,
   type LaneSegment,
@@ -19,6 +20,7 @@ import {
   type Rect,
   routeBetween,
   tagPoint,
+  treeRoute,
 } from "./layout.js";
 import {
   alertCount,
@@ -258,9 +260,22 @@ export function dashboardModel(input: DashboardInput): Dashboard {
     const a = placement.get(first);
     const b = placement.get(second);
     const others = placed.filter((p) => p.id !== lane.from && p.id !== lane.to).map((p) => p.rect);
-    const laid = a && b ? routeBetween(a.rect, b.rect, others) : [];
+    const far = lane.from === bridgeId ? lane.to : lane.from;
+    const touchesBridge = lane.from === bridgeId || lane.to === bridgeId;
+    // A Bridge hallway is an org-tree branch down to its room (ADR-0025); others route freely.
+    // Laid from `a` to `b`, the pair's shared ends, then turned to this lane's travel (ADR-0027).
+    const bridge = touchesBridge && lane.from !== lane.to ? (a?.bridge ? a : b) : undefined;
+    const child = bridge === a ? b : a;
+    const down = bridge && child ? treeRoute(bridge.rect, child.rect, child.row) : undefined;
+    const laid = down
+      ? bridge === a
+        ? down
+        : [...down].reverse()
+      : a && b
+        ? routeBetween(a.rect, b.rect, others)
+        : [];
     const route = reversed ? [...laid].reverse() : laid;
-    const center = tagPoint(route);
+    const center = down ? branchTag(down) : tagPoint(route);
     const onPair = paired ? lanePointAlong(route, PAIRED_LANE_TAG_AT, true) : undefined;
     const tag: LaneTag | undefined = onPair
       ? { at: onPair.at, shift: onPair.shift }
@@ -269,8 +284,6 @@ export function dashboardModel(input: DashboardInput): Dashboard {
       const p = lanePointAlong(route, u, paired);
       return p ? [p] : [];
     });
-    const far = lane.from === bridgeId ? lane.to : lane.from;
-    const touchesBridge = lane.from === bridgeId || lane.to === bridgeId;
     return {
       id: lane.id,
       label: laneLabel(i),
