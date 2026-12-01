@@ -82,6 +82,11 @@ export class DispatchStore {
     return this.get(row.id) as DispatchRecord;
   }
 
+  /** Runs `fn` in one SQLite transaction: every write it makes lands, or none does. */
+  atomically<T>(fn: () => T): T {
+    return this.#db.transaction(fn)();
+  }
+
   setWorkerRun(id: string, runId: string): void {
     this.#db.prepare("update dispatches set worker_run_id = ? where id = ?").run(runId, id);
   }
@@ -109,6 +114,14 @@ export class DispatchStore {
         .prepare("select * from dispatches where lead_session_id = ? order by created_at, rowid")
         .all(sessionId) as Row[]
     ).map(toDispatch);
+  }
+
+  /** The dispatch that opened this worker session, if one did (each dispatch opens its own). */
+  forWorkerSession(sessionId: string): DispatchRecord | undefined {
+    const row = this.#db
+      .prepare("select * from dispatches where worker_session_id = ? order by created_at limit 1")
+      .get(sessionId) as Row | undefined;
+    return row ? toDispatch(row) : undefined;
   }
 
   running(): DispatchRecord[] {

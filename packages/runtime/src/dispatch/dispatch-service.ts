@@ -40,10 +40,14 @@ const line = (m: ChatMessage, names: (id: string) => string, agent: string): str
 };
 
 /**
- * Overseer dispatch at depth 1 (brief §7). The `dispatch` tool starts a worker's run in a new
- * session and returns at once; when the worker's run ends, a report (summary plus files it wrote)
- * is posted into the lead's session and, with auto review on, the lead reviews it as soon as its
- * session is free. Workers never message each other.
+ * Dispatch (brief §7, ADR-0027). The `dispatch` tool starts a worker's run in a new session and
+ * returns at once. Any agent with dispatch can use it, within its reach and the station's depth,
+ * run and spend limits, so a worker may itself dispatch. A dispatch is done when its worker
+ * session has gone quiet: its run has ended, nothing it dispatched is still running, and it has
+ * reviewed every report it got. Then a report (the session's last reply plus the files it wrote)
+ * is posted into the dispatcher's session, level by level up the tree. The Commander's own
+ * session reviews reports when `autoReview` is on; a dispatched session always does, since its
+ * own report is not finished until it has folded in its workers'.
  */
 export class DispatchService {
   readonly #o: {
@@ -53,8 +57,19 @@ export class DispatchService {
     events: EventStore;
     dispatches: DispatchStore;
   };
-  /** Lead sessions with a report the lead has not yet reviewed. */
-  readonly #needsReview = new Set<string>();
+  /**
+   * Sessions with reports they have not yet reviewed: the lead run each report answers, oldest
+   * first. A review takes its place in the tree from that run, so reports from different
+   * requests are reviewed separately, each under its own request's limits.
+   */
+  readonly #needsReview = new Map<string, string[]>();
+  /** One `#step` at a time per session, so a dispatch is reported and reviewed once. */
+  readonly #advancing = new Map<string, Promise<void>>();
+  /**
+   * Dispatches admitted but whose worker run is not yet stored, per root run. They count toward
+   * the run cap, so two dispatches in one tree cannot both take its last slot across an await.
+   */
+  readonly #reserved = new Map<string, number>();
 
   constructor(options: {
     home: string;
@@ -66,9 +81,9 @@ export class DispatchService {
     this.#o = options;
     options.runs.registerTool("dispatch", this.dispatchTool());
     options.runs.registerTool("read_session", this.readSessionTool());
-    // A lead that was busy when a report arrived reviews it once its run ends.
+    // Any run ending may finish a dispatch, or free a session that has a report to review.
     options.runs.onSettled((run) => {
-      if (this.#needsReview.has(run.sessionId)) void this.#review(run.sessionId);
+      void this.#advance(run.sessionId);
     });
   }
 
@@ -79,7 +94,10 @@ export class DispatchService {
       inputSchema: {
         type: "object",
         properties: {
-          to: { type: "string", description: "The crew member's id, from your crew roster" },
+          to: {
+            type: "string",
+            description: "The crew member's id, from the crew you can hand work to",
+          },
           task: { type: "string", description: "What to do, with enough context to do it" },
           inputs: { type: "object", description: "Optional structured inputs for the task" },
         },
@@ -125,23 +143,49 @@ export class DispatchService {
 
   async #dispatch(
     input: unknown,
-    ctx: { agentId: string; sessionId: string; runId: string; depth: number },
+    ctx: { agentId: string; sessionId: string; runId: string; depth: number; signal: AbortSignal },
   ): Promise<unknown> {
     const parsed = DispatchInput.safeParse(input);
     if (!parsed.success) throw new Error("invalid input: `to` and `task` are required");
     const { to, task, inputs } = parsed.data;
     const loaded = await loadStationDir(this.#o.home);
     if (!loaded.station) throw new Error("the station has no valid station.json");
+    // A dispatcher cancelled while the station loaded starts nothing.
+    ctx.signal.throwIfAborted();
+    const tree = this.#o.runs.tree(ctx.runId);
+    const reserved = this.#reserved.get(tree.rootRunId) ?? 0;
     const check = checkDispatch({
       from: ctx.agentId,
       to,
       depth: ctx.depth,
       station: loaded.station,
       crew: loaded.agents,
+      chain: tree.chain,
+      tree: { ...tree, dispatchedRuns: tree.dispatchedRuns + reserved },
     });
     if (!check.ok) throw new Error(check.reason);
+    // Checked and reserved with no await between, so the run cap holds across concurrent sends.
+    this.#reserved.set(tree.rootRunId, reserved + 1);
+    try {
+      return await this.#admit(ctx, to, task, inputs, loaded, tree.rootRunId);
+    } finally {
+      const left = (this.#reserved.get(tree.rootRunId) ?? 1) - 1;
+      if (left > 0) this.#reserved.set(tree.rootRunId, left);
+      else this.#reserved.delete(tree.rootRunId);
+    }
+  }
 
-    const lead = loaded.agents.find((a) => a.id === ctx.agentId)?.config.name ?? ctx.agentId;
+  /** Opens the worker's session and starts its run, once the dispatch has been checked. */
+  async #admit(
+    ctx: { agentId: string; sessionId: string; runId: string; depth: number; signal: AbortSignal },
+    to: string,
+    task: string,
+    inputs: unknown,
+    loaded: Awaited<ReturnType<typeof loadStationDir>>,
+    rootRunId: string,
+  ): Promise<unknown> {
+    const leader = loaded.agents.find((a) => a.id === ctx.agentId)?.config;
+    const lead = leader?.name ?? ctx.agentId;
     const worker = this.#o.runs.createSession(to, `From ${lead}: ${task.slice(0, 60)}`);
     const dispatch = this.#o.dispatches.create({
       leadAgentId: ctx.agentId,
@@ -153,18 +197,21 @@ export class DispatchService {
       ...(inputs !== undefined ? { inputs } : {}),
     });
     const message = [
-      `Task from ${lead}, the Overseer:`,
+      `Task from ${lead}${leader?.role === "overseer" ? ", the Overseer" : ""}:`,
       task,
       ...(inputs !== undefined ? ["", "Inputs:", JSON.stringify(inputs, null, 2)] : []),
       "",
-      "When you are done, reply with a short summary of what you did and where any files are. Your reply is sent back to the Overseer.",
+      `When you are done, reply with a short summary of what you did and where any files are. Your reply is sent back to ${lead}.`,
     ].join("\n");
+    const depth = ctx.depth + 1;
     let runId: string;
     try {
       ({ runId } = await this.#o.runs.send(worker.id, message, {
         trigger: "dispatch",
-        depth: ctx.depth + 1,
+        depth,
         dispatchId: dispatch.id,
+        parentRunId: ctx.runId,
+        rootRunId,
       }));
     } catch (error) {
       this.#o.dispatches.finish(
@@ -175,14 +222,23 @@ export class DispatchService {
       throw error;
     }
     this.#o.dispatches.setWorkerRun(dispatch.id, runId);
+    // The dispatcher was cancelled while its worker was being started: the cascade that ran then
+    // could not see this run, so stop it now. It is the dispatcher's child, so later cascades do.
+    if (ctx.signal.aborted) await this.#o.runs.cancel(runId);
     this.#o.events.append({
       type: "dispatch.started",
       agentId: ctx.agentId,
       sessionId: ctx.sessionId,
       runId: ctx.runId,
-      payload: { dispatchId: dispatch.id, to, task },
+      payload: {
+        dispatchId: dispatch.id,
+        to,
+        task,
+        workerSessionId: worker.id,
+        workerRunId: runId,
+        depth,
+      },
     });
-    void this.#o.runs.settled(runId).then((run) => this.#complete(dispatch, run));
     return {
       dispatchId: dispatch.id,
       status: "started",
@@ -192,12 +248,145 @@ export class DispatchService {
     };
   }
 
-  /** Posts the worker's result into the lead's session and asks for a review. */
-  async #complete(dispatch: DispatchRecord, run: RunRecord): Promise<void> {
-    const status = outcome[run.state] ?? "failed";
-    const messages = this.#o.sessions
-      .messages(dispatch.workerSessionId)
-      .filter((m) => m.runId === run.id);
+  /**
+   * On startup, after the runs are marked interrupted: a dispatch still marked running can no
+   * longer finish, so its dispatcher gets an interrupted report instead of waiting forever.
+   */
+  recover(): DispatchRecord[] {
+    // A dispatch whose report could not be written stays running, for the next start to retry.
+    return this.#o.dispatches.running().filter((d) => {
+      try {
+        return this.#report(
+          d,
+          "interrupted",
+          "Interrupted: the daemon stopped while it was working.",
+        );
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  /**
+   * Resolves once no session is being checked: every report posted and every review decision
+   * made for what has settled so far. For tests and shutdown; runs still going are not awaited.
+   */
+  async idle(): Promise<void> {
+    while (this.#advancing.size) await Promise.all([...this.#advancing.values()]);
+  }
+
+  /** Re-checks a session once nothing else is checking it (see `#step`). */
+  #advance(sessionId: string): Promise<void> {
+    const prior = this.#advancing.get(sessionId) ?? Promise.resolve();
+    const next = prior.then(() => this.#step(sessionId)).catch(() => undefined);
+    this.#advancing.set(sessionId, next);
+    void next.then(() => {
+      if (this.#advancing.get(sessionId) === next) this.#advancing.delete(sessionId);
+    });
+    return next;
+  }
+
+  /**
+   * A free session reviews a report it has not seen yet. A free dispatched session with nothing of
+   * its own still out and nothing left to review is done, and reports up.
+   */
+  async #step(sessionId: string): Promise<void> {
+    if (this.#o.runs.hasActiveRun(sessionId)) return;
+    const own = this.#o.dispatches.forWorkerSession(sessionId);
+    for (let next = this.#needsReview.get(sessionId)?.[0]; next; ) {
+      const result = await this.#review(sessionId, own, next);
+      // A run got in first: the review stays pending, and that run's end comes back here.
+      if (result === "retry") return;
+      this.#reviewed(sessionId, next);
+      // A review that starts ends in a run that settles, which comes back here.
+      if (result === "started") return;
+      next = this.#needsReview.get(sessionId)?.[0];
+    }
+    if (own?.status !== "running") return;
+    if (this.#o.dispatches.forLeadSession(sessionId).some((d) => d.status === "running")) return;
+    await this.#complete(own);
+  }
+
+  /** Drops the pending reports of the same request as `leadRunId`: one review covers them. */
+  #reviewed(sessionId: string, leadRunId: string): void {
+    const rootOf = (id: string) => this.#o.sessions.getRun(id)?.rootRunId ?? id;
+    const root = rootOf(leadRunId);
+    const left = (this.#needsReview.get(sessionId) ?? []).filter((id) => rootOf(id) !== root);
+    if (left.length) this.#needsReview.set(sessionId, left);
+    else this.#needsReview.delete(sessionId);
+  }
+
+  /**
+   * Starts a review turn for a report. It continues the tree of the lead run the report answers,
+   * at its depth and under its parent, so it is held to that request's limits and chain.
+   * `retry` when a run started first, so the review must wait rather than be dropped.
+   */
+  async #review(
+    sessionId: string,
+    own: DispatchRecord | undefined,
+    leadRunId: string,
+  ): Promise<"started" | "skipped" | "retry"> {
+    const latest = this.#o.sessions.runs(sessionId)[0];
+    if (!latest) return "skipped";
+    const lead = this.#o.sessions.getRun(leadRunId) ?? latest;
+    const station = (await loadStationDir(this.#o.home)).station;
+    if (!station) return "skipped";
+    if (this.#o.runs.hasActiveRun(sessionId)) return "retry";
+    // A cancelled or stopped request starts nothing new; its report stays in the session for the
+    // Commander. A cancelled run of some other request in the same session does not stop this
+    // one's review.
+    const cancelledHere = latest.state === "cancelled" && latest.rootRunId === lead.rootRunId;
+    if (lead.state === "cancelled" || cancelledHere || this.#o.runs.stopped(lead.rootRunId)) {
+      return "skipped";
+    }
+    // The Commander's session follows the setting; a dispatched one reviews only while its own
+    // work is going well (not after it was stopped by a budget or failed).
+    if (own ? latest.state !== "completed" : !station.dispatch.autoReview) return "skipped";
+    if (this.#overTreeBudget(lead.id, station.budgets.perTreeUsd)) return "skipped";
+    try {
+      await this.#o.runs.continueSession(sessionId, {
+        trigger: "review",
+        depth: lead.depth,
+        rootRunId: lead.rootRunId,
+        ...(lead.parentRunId ? { parentRunId: lead.parentRunId } : {}),
+        // A nested review belongs to its dispatch, so cancelling the dispatch reaches it.
+        ...(own ? { dispatchId: own.id } : {}),
+      });
+      return "started";
+    } catch {
+      // A run started meanwhile: try again when it ends. Kill switch or archived: the report stays.
+      return this.#o.runs.hasActiveRun(sessionId) ? "retry" : "skipped";
+    }
+  }
+
+  #overTreeBudget(runId: string, cap: number | null | undefined): boolean {
+    return cap !== null && cap !== undefined && this.#o.runs.tree(runId).spentUsd >= cap;
+  }
+
+  /** The worker's session has gone quiet: report how it went to the dispatcher. */
+  async #complete(dispatch: DispatchRecord): Promise<void> {
+    // Everything after this check is synchronous, so no run can start in the worker's session
+    // between deciding it is quiet and reporting. A run that got in first reports when it ends.
+    if (this.#o.runs.hasActiveRun(dispatch.workerSessionId)) return;
+    const last = this.#o.sessions.runs(dispatch.workerSessionId)[0];
+    // Why it stopped, as recorded when it did, not as the caps stand now.
+    const cancelledBy = last
+      ? this.#o.events
+          .ofRun(last.id, ["run.cancelled"])
+          .flatMap((e) => (e.type === "run.cancelled" ? [e.payload.by] : []))
+          .at(-1)
+      : undefined;
+    const blockedScope = last
+      ? this.#o.events
+          .ofRun(last.id, ["budget.blocked"])
+          .flatMap((e) => (e.type === "budget.blocked" ? [e.payload.scope] : []))
+          .at(-1)
+      : undefined;
+    let status: Exclude<DispatchStatus, "running"> = (last && outcome[last.state]) ?? "failed";
+    // A run a spend cap cancelled was stopped by a budget, not by the Commander.
+    if (status === "cancelled" && cancelledBy === "budget") status = "blocked";
+    const overTree = cancelledBy === "budget" || blockedScope === "tree";
+    const messages = this.#o.sessions.messages(dispatch.workerSessionId);
     const lastReply = [...messages]
       .reverse()
       .find((m) => m.message.role === "assistant" && m.message.text)?.message;
@@ -210,11 +399,13 @@ export class DispatchService {
     );
     const why =
       status === "blocked"
-        ? "Stopped by a budget before it could finish."
+        ? overTree
+          ? "Stopped: this request reached its budget."
+          : "Stopped by a budget before it could finish."
         : status === "interrupted"
           ? "Interrupted: the daemon stopped while it was working."
           : status === "failed"
-            ? `Failed: ${run.error ?? "unknown error"}`
+            ? `Failed: ${last?.error ?? "unknown error"}`
             : status === "cancelled"
               ? "Cancelled by the Commander."
               : "";
@@ -225,14 +416,33 @@ export class DispatchService {
     ]
       .filter(Boolean)
       .join("\n\n");
+    if (!this.#report(dispatch, status, text, why)) return;
+    const pending = this.#needsReview.get(dispatch.leadSessionId) ?? [];
+    this.#needsReview.set(dispatch.leadSessionId, [...pending, dispatch.leadRunId]);
+    await this.#advance(dispatch.leadSessionId);
+  }
 
-    this.#o.dispatches.finish(dispatch.id, status, text);
-    this.#o.sessions.appendMessage(dispatch.leadSessionId, undefined, {
-      role: "report",
-      dispatchId: dispatch.id,
-      from: dispatch.workerAgentId,
-      status,
-      text,
+  /**
+   * Records how a dispatch ended and posts the report into the dispatcher's session. Returns false,
+   * changing nothing, when the dispatch had already ended.
+   */
+  #report(
+    dispatch: DispatchRecord,
+    status: Exclude<DispatchStatus, "running">,
+    text: string,
+    why = text,
+  ): boolean {
+    if (this.#o.dispatches.get(dispatch.id)?.status !== "running") return false;
+    // The status and the report land together: a dispatch is never ended without its report.
+    this.#o.dispatches.atomically(() => {
+      this.#o.dispatches.finish(dispatch.id, status, text);
+      this.#o.sessions.appendMessage(dispatch.leadSessionId, undefined, {
+        role: "report",
+        dispatchId: dispatch.id,
+        from: dispatch.workerAgentId,
+        status,
+        text,
+      });
     });
     const ids = {
       agentId: dispatch.leadAgentId,
@@ -258,22 +468,6 @@ export class DispatchService {
         payload: { dispatchId: dispatch.id, error: why },
       });
     }
-
-    const loaded = await loadStationDir(this.#o.home);
-    if (loaded.station?.dispatch.autoReview) {
-      this.#needsReview.add(dispatch.leadSessionId);
-      await this.#review(dispatch.leadSessionId);
-    }
-  }
-
-  /** Starts the lead's review turn if its session is free; otherwise waits for its run to end. */
-  async #review(sessionId: string): Promise<void> {
-    if (this.#o.runs.hasActiveRun(sessionId)) return;
-    this.#needsReview.delete(sessionId);
-    try {
-      await this.#o.runs.continueSession(sessionId, { trigger: "review", depth: 0 });
-    } catch {
-      // Kill switch on or session archived: the report stays in the session for the Commander.
-    }
+    return true;
   }
 }
