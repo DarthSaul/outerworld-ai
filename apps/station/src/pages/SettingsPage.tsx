@@ -135,7 +135,7 @@ function DispatchSection() {
   const client = useQueryClient();
   const saved = station.data?.station?.dispatch;
   const [draft, setDraft] = useState<{ depth?: string; runs?: string; review?: boolean }>({});
-  if (!saved) return null;
+  if (!saved) return <ErrorNote error={station.error} />;
   const depth = draft.depth ?? String(saved.maxDepth);
   const runs = draft.runs ?? String(saved.maxRunsPerTree);
   const review = draft.review ?? saved.autoReview;

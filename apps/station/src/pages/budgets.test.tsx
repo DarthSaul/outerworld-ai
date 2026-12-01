@@ -3,6 +3,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { axe } from "vitest-axe";
+import { ApiError } from "../lib/api.js";
 import { fakeApi, renderApp } from "../test/fake-daemon.js";
 
 const withBudgets = () => {
@@ -118,5 +119,17 @@ describe("Settings → Dispatch (ADR-0027)", () => {
     await user.type(runs, "51");
     await user.click(within(section).getByRole("button", { name: term("dispatch.save") }));
     expect(calls.some((c) => c.path === "/dispatch")).toBe(false);
+  });
+
+  it("says why when the station does not load, instead of showing nothing", async () => {
+    const fake = fakeApi();
+    const get = fake.api.get;
+    fake.api.get = async <T,>(path: string) => {
+      if (path === "/station") throw new ApiError(500, "station unreadable");
+      return get<T>(path);
+    };
+    renderApp("/system/settings/dispatch", fake);
+    const main = await screen.findByRole("main");
+    expect(await within(main).findByText("station unreadable")).toBeInTheDocument();
   });
 });
