@@ -132,7 +132,7 @@ const toolCall = (toolName: string, input: unknown, toolCallId: string): Chunk =
  * A step that waits for `ready` before it streams, to order runs that would race. It gives up
  * when the call is aborted, and fails the call if `ready` never comes.
  */
-const after =
+const whenReady =
   (ready: () => boolean, step: () => ReturnType<typeof reply>): Step =>
   (signal) => {
     const inner = step().stream as ReadableStream<Chunk>;
@@ -427,11 +427,15 @@ describe("nested dispatch", () => {
         ],
         Wren: [hanging],
         Quill: [
-          after(wrenRunning, () => costing(0.9, [toolCall("noop", {}, "n1")], "tool-calls")),
+          whenReady(wrenRunning, () => costing(0.9, [toolCall("noop", {}, "n1")], "tool-calls")),
           reply("never"),
         ],
       },
-      (home) => setBudgets(home, { perTreeUsd: 1 }),
+      (home) => {
+        setBudgets(home, { perTreeUsd: 1 });
+        // On, so it is the spent tree and not the setting that holds the review back.
+        setDispatch(home, { autoReview: true });
+      },
     );
     const lead = t.service.createSession("vesper", "Chat");
     const { runId: root } = await t.service.send(lead.id, "Go");
@@ -458,8 +462,8 @@ describe("nested dispatch", () => {
       ]),
     );
     expect(t.reports(lead.id).every((r) => r.text.includes("reached its budget"))).toBe(true);
-    // No review starts on a spent tree, and the tree refuses any further dispatch.
-    await new Promise((r) => setTimeout(r, 20));
+    // No review starts on a spent tree, once every report is posted and review decided.
+    await t.dispatch.idle();
     expect(t.sessions.runs(lead.id).filter((r) => r.trigger === "review")).toEqual([]);
     expect(t.service.tree(root).spentUsd).toBeGreaterThanOrEqual(1);
   });
@@ -572,6 +576,100 @@ describe("nested dispatch", () => {
     ]);
   });
 
+  it("starts no review for a request stopped after its root run had finished", async () => {
+    const t = withDispatch({
+      Vesper: [dispatchCall("quill", "Plan"), reply("Handed."), reply("never: a stopped request")],
+      Quill: [hanging],
+    });
+    const lead = t.service.createSession("vesper", "Chat");
+    const { runId: root } = await t.service.send(lead.id, "Plan");
+    await t.service.settled(root);
+    await until(
+      () => t.sessions.activeRuns().some((r) => r.agentId === "quill" && r.state === "running"),
+      "Quill at work",
+    );
+    await t.service.cancel(root);
+    await until(() => t.reports(lead.id).length === 1, "the report");
+    await t.dispatch.idle();
+    expect(t.service.stopped(root)).toBe(true);
+    expect(t.sessions.runs(lead.id).map((r) => [r.trigger, r.state])).toEqual([
+      ["user", "completed"],
+    ]);
+    // Nor can one be started for it directly.
+    await expect(
+      t.service.continueSession(lead.id, { trigger: "review", rootRunId: root }),
+    ).rejects.toThrow(/stopped/);
+  });
+
+  it("blocks a run whose own call filled the tree before its tools run", async () => {
+    const writes: unknown[] = [];
+    const t = withDispatch(
+      {
+        Wren: [
+          costing(1.2, [toolCall("write_file", { path: "notes.md" }, "w1")], "tool-calls"),
+          reply("never"),
+        ],
+      },
+      (home) => {
+        setBudgets(home, { perTreeUsd: 1 });
+        editStation(home, (s) => {
+          for (const room of s.rooms as { id: string; props: object[] }[]) {
+            if (room.id === "research") room.props = [...room.props, { kind: "files" }];
+          }
+        });
+      },
+      { tools: { write_file: writeTool(writes) } },
+    );
+    const s = t.service.createSession("wren", "Chat");
+    const { runId } = await t.service.send(s.id, "Write notes");
+    expect((await t.service.settled(runId)).state).toBe("blocked_budget");
+    expect(writes).toEqual([]);
+    expect(t.events.since(0).find((e) => e.type === "budget.blocked")?.payload).toMatchObject({
+      scope: "tree",
+    });
+    expect(t.errorsIn(s.id)).toEqual(["not run: this request reached its budget"]);
+    // A review cannot continue a spent request either.
+    await expect(
+      t.service.continueSession(s.id, { trigger: "review", rootRunId: runId }),
+    ).rejects.toThrow(/budget/);
+  });
+
+  it("reads a top-level run's approval mode at each tool call, not when it started", async () => {
+    const writes: unknown[] = [];
+    let edited = false;
+    const t = withDispatch(
+      {
+        Wren: [
+          whenReady(
+            () => edited,
+            () => callTool("write_file", { path: "notes.md" }, "w1"),
+          ),
+          reply("Wrote it."),
+        ],
+      },
+      (home) =>
+        editStation(home, (s) => {
+          for (const room of s.rooms as { id: string; props: object[] }[]) {
+            if (room.id === "research") room.props = [...room.props, { kind: "files" }];
+          }
+        }),
+      { tools: { write_file: writeTool(writes) } },
+    );
+    const s = t.service.createSession("wren", "Chat");
+    const { runId } = await t.service.send(s.id, "Write notes");
+    await until(() => t.sessions.getRun(runId)?.state === "running", "Wren at work");
+    // Wren is Full power when the run starts; the Commander switches it to Ask first.
+    editAgent(t.home, "wren", (a) => {
+      a.approvalMode = "ask";
+    });
+    edited = true;
+    await until(() => t.consents.pending().length === 1, "the consent request");
+    expect(writes).toEqual([]);
+    t.service.resolveConsent(t.consents.pending()[0]?.id ?? "", "denied");
+    await t.service.settled(runId);
+    expect(writes).toEqual([]);
+  });
+
   it("stops the Commander's own review with its request when the root run is cancelled", async () => {
     const t = withDispatch({
       Vesper: [dispatchCall("quill", "Plan"), reply("Handed."), hanging],
@@ -680,5 +778,26 @@ describe("nested dispatch", () => {
     await t.service.settled(d?.workerRunId ?? "");
     await new Promise((r) => setTimeout(r, 20));
     expect(t.reports(lead.id)).toHaveLength(1);
+  });
+
+  it("leaves a dispatch running when its interrupted report cannot be written, for the next start", async () => {
+    const t = withDispatch(
+      { Vesper: [dispatchCall("quill", "Plan"), reply("Handed.")], Quill: [hanging] },
+      (home) => setDispatch(home, { autoReview: false }),
+    );
+    const lead = t.service.createSession("vesper", "Chat");
+    await t.service.send(lead.id, "Plan");
+    await until(() => t.dispatches.running()[0]?.workerRunId !== undefined, "the dispatch");
+    const [d] = t.dispatches.running();
+    const append = t.sessions.appendMessage.bind(t.sessions);
+    t.sessions.appendMessage = () => {
+      throw new Error("disk full");
+    };
+    expect(t.dispatch.recover()).toEqual([]);
+    expect(t.dispatches.get(d?.id ?? "")?.status).toBe("running");
+    t.sessions.appendMessage = append;
+    expect(t.dispatch.recover().map((r) => r.id)).toEqual([d?.id]);
+    expect(t.reports(lead.id)).toHaveLength(1);
+    await t.service.cancel(d?.workerRunId ?? "");
   });
 });

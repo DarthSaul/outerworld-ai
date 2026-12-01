@@ -82,6 +82,11 @@ export class DispatchStore {
     return this.get(row.id) as DispatchRecord;
   }
 
+  /** Runs `fn` in one SQLite transaction: every write it makes lands, or none does. */
+  atomically<T>(fn: () => T): T {
+    return this.#db.transaction(fn)();
+  }
+
   setWorkerRun(id: string, runId: string): void {
     this.#db.prepare("update dispatches set worker_run_id = ? where id = ?").run(runId, id);
   }

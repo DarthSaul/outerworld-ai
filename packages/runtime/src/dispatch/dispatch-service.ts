@@ -253,11 +253,18 @@ export class DispatchService {
    * longer finish, so its dispatcher gets an interrupted report instead of waiting forever.
    */
   recover(): DispatchRecord[] {
-    const stuck = this.#o.dispatches.running();
-    for (const d of stuck) {
-      this.#report(d, "interrupted", "Interrupted: the daemon stopped while it was working.");
-    }
-    return stuck;
+    // A dispatch whose report could not be written stays running, for the next start to retry.
+    return this.#o.dispatches.running().filter((d) => {
+      try {
+        return this.#report(
+          d,
+          "interrupted",
+          "Interrupted: the daemon stopped while it was working.",
+        );
+      } catch {
+        return false;
+      }
+    });
   }
 
   /**
@@ -325,10 +332,13 @@ export class DispatchService {
     const station = (await loadStationDir(this.#o.home)).station;
     if (!station) return "skipped";
     if (this.#o.runs.hasActiveRun(sessionId)) return "retry";
-    // A cancelled request starts nothing new; its report stays in the session for the Commander.
-    // A cancelled run of some other request in the same session does not stop this one's review.
+    // A cancelled or stopped request starts nothing new; its report stays in the session for the
+    // Commander. A cancelled run of some other request in the same session does not stop this
+    // one's review.
     const cancelledHere = latest.state === "cancelled" && latest.rootRunId === lead.rootRunId;
-    if (lead.state === "cancelled" || cancelledHere) return "skipped";
+    if (lead.state === "cancelled" || cancelledHere || this.#o.runs.stopped(lead.rootRunId)) {
+      return "skipped";
+    }
     // The Commander's session follows the setting; a dispatched one reviews only while its own
     // work is going well (not after it was stopped by a budget or failed).
     if (own ? latest.state !== "completed" : !station.dispatch.autoReview) return "skipped";
@@ -423,13 +433,16 @@ export class DispatchService {
     why = text,
   ): boolean {
     if (this.#o.dispatches.get(dispatch.id)?.status !== "running") return false;
-    this.#o.dispatches.finish(dispatch.id, status, text);
-    this.#o.sessions.appendMessage(dispatch.leadSessionId, undefined, {
-      role: "report",
-      dispatchId: dispatch.id,
-      from: dispatch.workerAgentId,
-      status,
-      text,
+    // The status and the report land together: a dispatch is never ended without its report.
+    this.#o.dispatches.atomically(() => {
+      this.#o.dispatches.finish(dispatch.id, status, text);
+      this.#o.sessions.appendMessage(dispatch.leadSessionId, undefined, {
+        role: "report",
+        dispatchId: dispatch.id,
+        from: dispatch.workerAgentId,
+        status,
+        text,
+      });
     });
     const ids = {
       agentId: dispatch.leadAgentId,

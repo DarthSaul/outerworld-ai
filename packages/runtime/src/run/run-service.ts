@@ -1,5 +1,4 @@
 import {
-  type AgentConfig,
   type ApprovalMode,
   assemblePrompt,
   type BudgetLine,
@@ -278,6 +277,11 @@ export class RunService {
   /** Directions queued for running runs, injected before their next model call. */
   readonly #directions = new Map<string, string[]>();
   readonly #settledListeners = new Set<(run: RunRecord) => void>();
+  /**
+   * Requests the Commander stopped, by root run (ADR-0027). Kept apart from how the root run
+   * ended: a root that had already finished still stops its request, and no review starts for it.
+   */
+  readonly #stopped = new Set<string>();
   readonly #tools: Record<string, ToolImpl>;
 
   constructor(options: RunServiceOptions) {
@@ -469,6 +473,15 @@ export class RunService {
     if (this.hasActiveRun(sessionId)) {
       throw new ConflictError("a run is already running in this session");
     }
+    // A review continues a request: never one that was stopped, or that has spent its cap.
+    if (trigger === "review" && options.rootRunId !== undefined) {
+      if (this.#stopped.has(options.rootRunId)) {
+        throw new ConflictError("this request was stopped");
+      }
+      if (loaded.station && this.#treeSpent(loaded.station.budgets, options.rootRunId)) {
+        throw new ConflictError("this request has reached its budget");
+      }
+    }
     const owner = current.agentId;
     const agentModel = loaded.agents.find((a) => a.id === owner)?.config.model ?? "unknown";
     // The crew member's model, then this conversation's choice, then this send's (a schedule's).
@@ -528,7 +541,9 @@ export class RunService {
    * descendants are still cancelled.
    */
   async cancel(runId: string, by: "user" | "kill_switch" | "budget" = "user"): Promise<void> {
-    if (!this.#o.sessions.getRun(runId)) throw new NotFoundError(`no run "${runId}"`);
+    const target = this.#o.sessions.getRun(runId);
+    if (!target) throw new NotFoundError(`no run "${runId}"`);
+    if (target.rootRunId === target.id) this.#stopped.add(target.id);
     const seen = new Set<string>();
     const queue = [runId];
     for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
@@ -567,6 +582,11 @@ export class RunService {
         .length,
       spentUsd: this.#o.spend.forTree(rootRunId).costUsd,
     };
+  }
+
+  /** Whether the request this root run started was stopped with `cancel` (ADR-0027). */
+  stopped(rootRunId: string): boolean {
+    return this.#stopped.has(rootRunId);
   }
 
   /** Whether a tree has reached its spend cap (ADR-0027); never with no cap. */
@@ -838,19 +858,20 @@ export class RunService {
         chain: sessions.lineage(run.id).map((r) => r.agentId),
       });
 
+      const block = (blocked: BudgetLine): RunRecord => {
+        sessions.transition(run.id, "block_budget");
+        events.append({ type: "budget.blocked", ...ids, payload: { ...blocked } });
+        // A tree that reached its cap stops everywhere, not only where the check ran, whichever
+        // cap was reported first. A run-only cap stops only this run.
+        if (blocked.scope === "tree" || this.#treeSpent(station.budgets, run.rootRunId)) {
+          this.#cancelTree(run.rootRunId, run.id);
+        }
+        return sessions.getRun(run.id) as RunRecord;
+      };
       const maxSteps = this.#o.maxSteps ?? 12;
       for (let step = 1; step <= maxSteps; step++) {
         const blocked = this.#budgetCheck(station.budgets, ids, run.rootRunId);
-        if (blocked) {
-          sessions.transition(run.id, "block_budget");
-          events.append({ type: "budget.blocked", ...ids, payload: { ...blocked } });
-          // A tree that reached its cap stops everywhere, not only where the check ran, whichever
-          // cap was reported first. A run-only cap stops only this run.
-          if (blocked.scope === "tree" || this.#treeSpent(station.budgets, run.rootRunId)) {
-            this.#cancelTree(run.rootRunId, run.id);
-          }
-          return sessions.getRun(run.id) as RunRecord;
-        }
+        if (blocked) return block(blocked);
         for (const direction of this.#directions.get(run.id) ?? []) {
           sessions.appendMessage(run.sessionId, run.id, {
             role: "user",
@@ -897,6 +918,24 @@ export class RunService {
             ...(result.toolCalls.length ? { toolCalls: result.toolCalls } : {}),
           });
         }
+        // This call filled the tree: its tools never run, as its siblings' were stopped. A final
+        // reply has nothing left to run, and completes.
+        const overTree = result.toolCalls.length
+          ? this.#treeSpent(station.budgets, run.rootRunId) &&
+            this.#budgetCheck(station.budgets, ids, run.rootRunId)
+          : undefined;
+        if (overTree) {
+          for (const call of result.toolCalls) {
+            sessions.appendMessage(run.sessionId, run.id, {
+              role: "tool",
+              toolCallId: call.id,
+              name: call.name,
+              output: "not run: this request reached its budget",
+              isError: true,
+            });
+          }
+          return block(overTree);
+        }
         if (result.toolCalls.length === 0) {
           sessions.transition(run.id, "complete");
           events.append({ type: "run.completed", ...ids, payload: { trigger: run.trigger } });
@@ -904,18 +943,11 @@ export class RunService {
         }
         for (const call of result.toolCalls) {
           signal.throwIfAborted();
-          await this.#runTool(
-            call,
-            offered,
-            registry,
-            ids,
-            agent.config,
-            run.depth,
-            signal,
-            skillIds,
-          );
+          await this.#runTool(call, offered, registry, ids, run.depth, signal, skillIds);
         }
       }
+      // Cancelled during the last step's tools: a cancel, not a completion. Their results stay.
+      signal.throwIfAborted();
       sessions.transition(run.id, "complete");
       events.append({
         type: "run.completed",
@@ -1055,16 +1087,16 @@ export class RunService {
 
   /**
    * Strictest approval wins (ADR-0027): a run works under *Ask first* if its own agent or any agent
-   * above it in the dispatch chain is *Ask first*, all read from their configs now. An agent that
+   * above it in the dispatch chain is *Ask first*, all read from their configs now, so a change
+   * made while a run is going applies from its next tool call. An agent that
    * is gone counts as *Ask first*.
    */
-  async #approvalMode(runId: string, agent: AgentConfig): Promise<ApprovalMode> {
-    const chain = this.#o.sessions.lineage(runId);
-    if (chain.length <= 1) return agent.approvalMode;
+  async #approvalMode(runId: string, agentId: string): Promise<ApprovalMode> {
+    const chain = this.#o.sessions.lineage(runId).map((r) => r.agentId);
     const loaded = await loadStationDir(this.#o.home);
     const modeOf = (id: string) =>
       loaded.agents.find((a) => a.id === id)?.config.approvalMode ?? "ask";
-    return effectiveApprovalMode(chain.map((r) => modeOf(r.agentId)));
+    return effectiveApprovalMode((chain.length ? chain : [agentId]).map(modeOf));
   }
 
   /** Double enforcement: a call to anything not offered is rejected here and never executed. */
@@ -1073,7 +1105,6 @@ export class RunService {
     offered: readonly { name: string; class: ToolClass }[],
     registry: Readonly<Record<string, ToolImpl>>,
     ids: { agentId: string; sessionId: string; runId: string },
-    agent: AgentConfig,
     depth: number,
     signal: AbortSignal,
     skills: readonly string[],
@@ -1109,7 +1140,7 @@ export class RunService {
       ...ids,
       payload: { toolCallId: call.id, tool: call.name, input: call.input, class: grant.class },
     });
-    const mode = await this.#approvalMode(ids.runId, agent);
+    const mode = await this.#approvalMode(ids.runId, ids.agentId);
     // Cancelled while the chain's configs loaded: ask nothing, run nothing.
     signal.throwIfAborted();
     if (needsConsent(grant.class, mode)) {
