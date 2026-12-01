@@ -28,8 +28,8 @@ requests your agents make; see [docs/PRIVACY.md](docs/PRIVACY.md).
   key, and the reasoning level for that conversation.
 - **Delegation**: the Overseer dispatches tasks to crew members, and crew you allow can pass
   part of a task on to their roommates and along hallways, up to three levels deep. Workers run
-  concurrently, each result returns to whoever asked for it, and every request has a run cap and
-  a spend cap of its own (ADR-0027).
+  concurrently, each result returns to whoever asked for it, and every request has a run cap and,
+  by default, a spend cap of its own (ADR-0027).
 - **Crew members as documents**: identity, purpose, standing orders, and context as markdown;
   model, approval mode (*Ask first* or *Full power*), and grants as config. Each crew member's
   page has Brief, Schedules, Memory, and Config tabs.
