@@ -338,15 +338,14 @@ const at = (point: readonly [number, number], shift: readonly [number, number]) 
   top: offset(point[1], shift[1]),
 });
 
-/** Packets on a hallway with traffic: up to two, every second one running the other way. */
+/** Packets on a hallway with traffic: up to two, spaced apart, each running the hallway's way. */
 function packetsFor(lane: DashboardLane, t: number): { id: string; left: string; top: string }[] {
   const count = Math.min(2, lane.traffic);
   const total = routeLength(lane.route);
   if (!count || !total) return [];
   const seed = (lane.label.charCodeAt(lane.label.length - 1) * 0.13) % 1;
   return Array.from({ length: count }, (_, k) => {
-    let u = ((t * PACKET_SPEED) / total + k / count + seed) % 1;
-    if (k % 2 === 1) u = 1 - u;
+    const u = ((t * PACKET_SPEED) / total + k / count + seed) % 1;
     const p = lanePointAlong(lane.route, u, lane.paired);
     return { id: `${lane.id}:${k}`, ...at(p?.at ?? [0, 0], p?.shift ?? [0, 0]) };
   });
